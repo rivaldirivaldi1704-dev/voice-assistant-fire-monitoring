@@ -161,6 +161,10 @@
     🟡 Menghubungkan ke MQTT...
   </div>
 
+  <div id="lastUpdate" style="text-align:center; margin:-8px 0 18px; color:#666; font-size:13px;">
+    Data terakhir: belum diterima
+  </div>
+
   <!-- STATUS -->
   <div id="statusBox" class="status-box">
 
@@ -277,393 +281,185 @@ KONFIGURASI MQTT
 =========================================================
 */
 
-const MQTT_SERVER =
-  "wss://broker.hivemq.com:8884/mqtt";
+const MQTT_SERVER = "wss://broker.hivemq.com:8884/mqtt";
 
-const MQTT_TOPIC =
-  "mall/gudang/kebakaran";
+// HARUS SAMA PERSIS dengan topic pada program ESP32.
+const MQTT_TOPIC = "mall/gudang/kebakaran";
 
+const BATAS_DATA_KEDALUWARSA = 5000; // 5 detik
 
 /*
 =========================================================
-VARIABEL DATA
+PENYIMPANAN DATA TERBARU
 =========================================================
 */
 
 let dataTerakhir = null;
-
+let waktuDataTerakhir = 0;
 
 /*
 =========================================================
-CONNECT MQTT
+KONEKSI MQTT
 =========================================================
 */
 
 const client = mqtt.connect(MQTT_SERVER, {
-
-  clientId:
-    "github-fire-monitor-" +
-    Math.random()
-      .toString(16)
-      .substring(2),
-
+  clientId: "github-fire-monitor-" + Math.random().toString(16).slice(2, 10),
   clean: true,
-
   connectTimeout: 10000,
-
-  reconnectPeriod: 3000
-
+  reconnectPeriod: 3000,
+  keepalive: 30
 });
-
-
-/*
-=========================================================
-SAAT MQTT TERHUBUNG
-=========================================================
-*/
 
 client.on("connect", function () {
+  document.getElementById("connection").innerText = "🟢 MQTT TERHUBUNG";
+  log("MQTT terhubung. Berlangganan topic: " + MQTT_TOPIC);
 
-  console.log("MQTT CONNECTED");
-
-  document.getElementById("connection").innerHTML =
-    "🟢 MQTT TERHUBUNG";
-
-  log("MQTT terhubung.");
-
-  client.subscribe(
-    MQTT_TOPIC,
-    function(error) {
-
-      if (error) {
-
-        console.error(
-          "Subscribe error:",
-          error
-        );
-
-        log(
-          "Gagal subscribe MQTT."
-        );
-
-      }
-
-      else {
-
-        console.log(
-          "Subscribe berhasil:",
-          MQTT_TOPIC
-        );
-
-        log(
-          "Berhasil subscribe topic."
-        );
-
-      }
-
+  client.subscribe(MQTT_TOPIC, { qos: 0 }, function (error, granted) {
+    if (error) {
+      console.error("Subscribe error:", error);
+      document.getElementById("connection").innerText = "🔴 GAGAL SUBSCRIBE MQTT";
+      log("Gagal subscribe MQTT: " + error.message);
+      return;
     }
-  );
 
+    console.log("Subscribe berhasil:", granted);
+    log("Berhasil subscribe: " + MQTT_TOPIC);
+  });
 });
 
+client.on("reconnect", function () {
+  document.getElementById("connection").innerText = "🟡 MENGHUBUNGKAN ULANG MQTT...";
+});
+
+client.on("offline", function () {
+  tandaiDataTidakTersedia("🟠 MQTT TERPUTUS");
+});
+
+client.on("close", function () {
+  tandaiDataTidakTersedia("🟠 MQTT TERPUTUS");
+});
+
+client.on("error", function (error) {
+  console.error("MQTT ERROR:", error);
+  document.getElementById("connection").innerText = "🔴 MQTT ERROR";
+  log("MQTT error: " + (error.message || error));
+});
 
 /*
 =========================================================
-MQTT ERROR
+VALIDASI DAN PENERIMAAN PESAN MQTT
 =========================================================
 */
 
-client.on("error", function(error) {
+client.on("message", function (topic, message, packet) {
+  // Abaikan pesan dari topic lain.
+  if (topic !== MQTT_TOPIC) return;
 
-  console.error(
-    "MQTT ERROR:",
-    error
-  );
-
-  document.getElementById("connection").innerHTML =
-    "🔴 MQTT ERROR";
-
-  log(
-    "MQTT error."
-  );
-
-});
-
-
-/*
-=========================================================
-MQTT OFFLINE
-=========================================================
-*/
-
-client.on("offline", function() {
-
-  document.getElementById("connection").innerHTML =
-    "🟠 MQTT TERPUTUS";
-
-});
-
-
-/*
-=========================================================
-MENERIMA PESAN MQTT
-=========================================================
-*/
-
-client.on("message", function(topic, message) {
-
-  console.log("==============================");
-
-  console.log(
-    "TOPIC:",
-    topic
-  );
-
-  const raw =
-    message.toString();
-
-  console.log(
-    "RAW MQTT:",
-    raw
-  );
+  const raw = message.toString();
+  console.log("TOPIC:", topic);
+  console.log("RAW MQTT:", raw);
 
   try {
+    const data = JSON.parse(raw);
 
-    /*
-    ---------------------------------------------
-    UBAH JSON MENJADI OBJECT
-    ---------------------------------------------
-    */
+    const suhu = Number(data.suhu);
+    const kelembapan = Number(data.kelembapan);
+    const status = String(data.status || "").trim().toUpperCase();
 
-    const data =
-      JSON.parse(raw);
+    // Tolak paket yang tidak memiliki angka sensor/status valid.
+    if (!Number.isFinite(suhu) || !Number.isFinite(kelembapan) || !status) {
+      throw new Error("Field suhu, kelembapan, atau status tidak valid");
+    }
 
+    const statusDiizinkan = ["AMAN", "WASPADA", "BAHAYA", "KEBAKARAN TERDETEKSI"];
+    if (!statusDiizinkan.includes(status)) {
+      throw new Error("Status tidak dikenal: " + status);
+    }
 
-    /*
-    ---------------------------------------------
-    SIMPAN DATA TERAKHIR
-    ---------------------------------------------
-    */
+    // Simpan snapshot satu pesan utuh; dashboard dan suara memakai objek yang sama.
+    dataTerakhir = Object.freeze({
+      suhu: suhu,
+      kelembapan: kelembapan,
+      status: status === "BAHAYA" ? "KEBAKARAN TERDETEKSI" : status,
+      led_hijau: normalisasiOnOff(data.led_hijau),
+      led_merah: normalisasiOnOff(data.led_merah),
+      buzzer: normalisasiOnOff(data.buzzer),
+      relay: normalisasiOnOff(data.relay)
+    });
 
-    dataTerakhir = data;
+    waktuDataTerakhir = Date.now();
+    tampilkanData(dataTerakhir);
 
+    document.getElementById("connection").innerText = "🟢 MQTT TERHUBUNG — DATA DITERIMA";
+    document.getElementById("lastUpdate").innerText =
+      "Data terakhir diterima: " + new Date(waktuDataTerakhir).toLocaleTimeString("id-ID");
 
-    /*
-    ---------------------------------------------
-    TAMPILKAN KE DASHBOARD
-    ---------------------------------------------
-    */
+    console.log("SNAPSHOT DATA TERBARU:", dataTerakhir);
+    if (packet && packet.retain) {
+      console.warn("Pesan yang diterima adalah retained message (data tersimpan broker).");
+    }
+    log("Paket data valid diterima dari ESP32.");
 
-    tampilkanData(data);
-
-
-    /*
-    ---------------------------------------------
-    LOG
-    ---------------------------------------------
-    */
-
-    log(
-      "Data MQTT diterima: " +
-      raw
-    );
-
-
+  } catch (error) {
+    console.error("Pesan MQTT ditolak:", error, raw);
+    log("Pesan MQTT tidak valid: " + error.message);
   }
-
-  catch(error) {
-
-    console.error(
-      "JSON tidak valid:",
-      error
-    );
-
-    log(
-      "ERROR: JSON MQTT tidak valid."
-    );
-
-  }
-
 });
 
+function normalisasiOnOff(nilai) {
+  if (nilai === undefined || nilai === null || String(nilai).trim() === "") {
+    return "TIDAK DIKETAHUI";
+  }
+  return String(nilai).trim().toUpperCase();
+}
+
+function tandaiDataTidakTersedia(pesan) {
+  document.getElementById("connection").innerText = pesan;
+  // Data lama tidak boleh dibacakan setelah koneksi terputus.
+  dataTerakhir = null;
+  waktuDataTerakhir = 0;
+  document.getElementById("lastUpdate").innerText = "Data tidak tersedia / menunggu paket baru";
+}
 
 /*
 =========================================================
-FUNGSI MENAMPILKAN DATA
+TAMPILKAN DATA PADA DASHBOARD
 =========================================================
 */
 
 function tampilkanData(data) {
+  document.getElementById("suhu").innerText = data.suhu.toFixed(1) + " °C";
+  document.getElementById("kelembapan").innerText = data.kelembapan.toFixed(1) + " %";
+  document.getElementById("status").innerText = data.status;
+  document.getElementById("ledHijau").innerText = data.led_hijau;
+  document.getElementById("ledMerah").innerText = data.led_merah;
+  document.getElementById("buzzer").innerText = data.buzzer;
+  document.getElementById("relay").innerText = data.relay;
 
-  /*
-  ---------------------------------------------
-  SUHU
-  ---------------------------------------------
-  */
-
-  let suhu =
-    Number(data.suhu);
-
-  if (!isNaN(suhu)) {
-
-    document.getElementById("suhu").innerText =
-      suhu.toFixed(1) + " °C";
-
-  }
-
-
-  /*
-  ---------------------------------------------
-  KELEMBAPAN
-  ---------------------------------------------
-  */
-
-  let kelembapan =
-    Number(data.kelembapan);
-
-  if (!isNaN(kelembapan)) {
-
-    document.getElementById("kelembapan").innerText =
-      kelembapan.toFixed(1) + " %";
-
-  }
-
-
-  /*
-  ---------------------------------------------
-  STATUS
-  ---------------------------------------------
-  */
-
-  document.getElementById("status").innerText =
-    data.status || "--";
-
-
-  /*
-  ---------------------------------------------
-  LED HIJAU
-  ---------------------------------------------
-  */
-
-  document.getElementById("ledHijau").innerText =
-    data.led_hijau || "--";
-
-
-  /*
-  ---------------------------------------------
-  LED MERAH
-  ---------------------------------------------
-  */
-
-  document.getElementById("ledMerah").innerText =
-    data.led_merah || "--";
-
-
-  /*
-  ---------------------------------------------
-  BUZZER
-  ---------------------------------------------
-  */
-
-  document.getElementById("buzzer").innerText =
-    data.buzzer || "--";
-
-
-  /*
-  ---------------------------------------------
-  RELAY
-  ---------------------------------------------
-  */
-
-  document.getElementById("relay").innerText =
-    data.relay || "--";
-
-
-  /*
-  ---------------------------------------------
-  WARNA STATUS
-  ---------------------------------------------
-  */
-
-  const statusBox =
-    document.getElementById("statusBox");
-
-  statusBox.style.borderColor =
-    "#888";
-
-
+  const statusBox = document.getElementById("statusBox");
   if (data.status === "AMAN") {
-
-    statusBox.style.borderColor =
-      "green";
-
+    statusBox.style.borderColor = "green";
+  } else if (data.status === "WASPADA") {
+    statusBox.style.borderColor = "orange";
+  } else {
+    statusBox.style.borderColor = "red";
   }
-
-  else if (data.status === "WASPADA") {
-
-    statusBox.style.borderColor =
-      "orange";
-
-  }
-
-  else if (
-    data.status ===
-    "KEBAKARAN TERDETEKSI"
-  ) {
-
-    statusBox.style.borderColor =
-      "red";
-
-  }
-
 }
-
 
 /*
 =========================================================
-FUNGSI MENGUBAH ON/OFF/BLINK
+TERJEMAHAN STATUS AKTUATOR UNTUK SUARA
 =========================================================
 */
 
 function bahasaIndonesia(nilai) {
-
-  if (!nilai) {
-
-    return "tidak diketahui";
-
-  }
-
-
-  const v =
-    String(nilai)
-      .toUpperCase();
-
-
-  if (v === "ON") {
-
-    return "menyala";
-
-  }
-
-
-  if (v === "OFF") {
-
-    return "mati";
-
-  }
-
-
-  if (v === "BLINK") {
-
-    return "berkedip";
-
-  }
-
-
-  return String(nilai);
-
+  const v = String(nilai || "").trim().toUpperCase();
+  if (v === "ON") return "menyala";
+  if (v === "OFF") return "mati";
+  if (v === "BLINK") return "berkedip";
+  return "tidak diketahui";
 }
-
 
 /*
 =========================================================
@@ -672,140 +468,35 @@ VOICE ASSISTANT
 */
 
 function bacaKondisi() {
-
-  /*
-  ---------------------------------------------
-  CEK DATA
-  ---------------------------------------------
-  */
-
-  if (!dataTerakhir) {
-
-    bicara(
-      "Data dari sistem monitoring belum diterima."
-    );
-
+  if (!dataTerakhir || !waktuDataTerakhir) {
+    bicara("Data monitoring belum diterima. Pastikan ESP32 dan koneksi MQTT aktif.");
     return;
-
   }
 
+  const umurData = Date.now() - waktuDataTerakhir;
+  if (umurData > BATAS_DATA_KEDALUWARSA) {
+    bicara("Peringatan. Data terakhir sudah lebih dari lima detik. Saya tidak akan membacakan data lama. Periksa koneksi ESP32 dan MQTT.");
+    return;
+  }
 
-  /*
-  ---------------------------------------------
-  AMBIL DATA
-  ---------------------------------------------
-  */
+  // Ambil satu snapshot supaya semua nilai suara berasal dari paket yang sama.
+  const snapshot = dataTerakhir;
 
-  const suhu =
-    Number(dataTerakhir.suhu);
+  let kalimat =
+    "Data monitoring terbaru. " +
+    "Suhu " + snapshot.suhu.toFixed(1) + " derajat Celsius. " +
+    "Kelembapan " + snapshot.kelembapan.toFixed(1) + " persen. " +
+    "Status gudang " + snapshot.status.toLowerCase() + ". " +
+    "LED hijau " + bahasaIndonesia(snapshot.led_hijau) + ". " +
+    "LED merah " + bahasaIndonesia(snapshot.led_merah) + ". " +
+    "Buzzer " + bahasaIndonesia(snapshot.buzzer) + ". " +
+    "Relay " + bahasaIndonesia(snapshot.relay) + ".";
 
-
-  const kelembapan =
-    Number(dataTerakhir.kelembapan);
-
-
-  const status =
-    dataTerakhir.status ||
-    "tidak diketahui";
-
-
-  const ledHijau =
-    bahasaIndonesia(
-      dataTerakhir.led_hijau
-    );
-
-
-  const ledMerah =
-    bahasaIndonesia(
-      dataTerakhir.led_merah
-    );
-
-
-  const buzzer =
-    bahasaIndonesia(
-      dataTerakhir.buzzer
-    );
-
-
-  const relay =
-    bahasaIndonesia(
-      dataTerakhir.relay
-    );
-
-
-  /*
-  ---------------------------------------------
-  BUAT KALIMAT
-  ---------------------------------------------
-  */
-
-  let kalimat = "";
-
-
-  kalimat +=
-    "Suhu " +
-    suhu.toFixed(1) +
-    " derajat Celsius. ";
-
-
-  kalimat +=
-    "Kelembapan " +
-    kelembapan.toFixed(1) +
-    " persen. ";
-
-
-  kalimat +=
-    "Status sistem " +
-    status.toLowerCase() +
-    ". ";
-
-
-  kalimat +=
-    "LED hijau " +
-    ledHijau +
-    ". ";
-
-
-  kalimat +=
-    "LED merah " +
-    ledMerah +
-    ". ";
-
-
-  kalimat +=
-    "Buzzer " +
-    buzzer +
-    ". ";
-
-
-  kalimat +=
-    "Relay " +
-    relay +
-    ".";
-
-
-  /*
-  ---------------------------------------------
-  TAMPILKAN DI CONSOLE
-  ---------------------------------------------
-  */
-
-  console.log(
-    "KALIMAT VOICE:",
-    kalimat
-  );
-
-
-  /*
-  ---------------------------------------------
-  BACA
-  ---------------------------------------------
-  */
-
+  console.log("DATA YANG DIBACAKAN:", snapshot);
+  console.log("USIA DATA (ms):", umurData);
+  console.log("KALIMAT VOICE:", kalimat);
   bicara(kalimat);
-
 }
-
 
 /*
 =========================================================
@@ -814,79 +505,32 @@ TEXT TO SPEECH
 */
 
 function bicara(teks) {
-
-  if (
-    !("speechSynthesis" in window)
-  ) {
-
-    alert(
-      "Browser tidak mendukung Voice Assistant."
-    );
-
+  if (!("speechSynthesis" in window)) {
+    alert("Browser tidak mendukung Voice Assistant.");
     return;
-
   }
 
-
-  /*
-  HENTIKAN SUARA SEBELUMNYA
-  */
-
   window.speechSynthesis.cancel();
-
-
-  /*
-  BUAT SUARA
-  */
-
-  const utterance =
-    new SpeechSynthesisUtterance(
-      teks
-    );
-
-
-  /*
-  BAHASA INDONESIA
-  */
-
-  utterance.lang =
-    "id-ID";
-
-
-  /*
-  KECEPATAN SUARA
-  */
-
-  utterance.rate =
-    0.9;
-
-
-  /*
-  NADA
-  */
-
-  utterance.pitch =
-    1.0;
-
-
-  /*
-  VOLUME
-  */
-
-  utterance.volume =
-    1.0;
-
-
-  /*
-  JALANKAN
-  */
-
-  window.speechSynthesis.speak(
-    utterance
-  );
-
+  const utterance = new SpeechSynthesisUtterance(teks);
+  utterance.lang = "id-ID";
+  utterance.rate = 0.9;
+  utterance.pitch = 1.0;
+  utterance.volume = 1.0;
+  window.speechSynthesis.speak(utterance);
 }
 
+/*
+=========================================================
+PEMERIKSAAN DATA KEDALUWARSA
+=========================================================
+*/
+
+setInterval(function () {
+  if (waktuDataTerakhir && Date.now() - waktuDataTerakhir > BATAS_DATA_KEDALUWARSA) {
+    document.getElementById("connection").innerText = "🟠 DATA TIDAK DIPERBARUI";
+    document.getElementById("lastUpdate").innerText = "Paket terakhir sudah lebih dari 5 detik";
+  }
+}, 1000);
 
 /*
 =========================================================
@@ -895,24 +539,9 @@ LOG
 */
 
 function log(teks) {
-
-  const logElement =
-    document.getElementById("log");
-
-
-  const waktu =
-    new Date()
-      .toLocaleTimeString(
-        "id-ID"
-      );
-
-
-  logElement.innerText =
-    "[" +
-    waktu +
-    "] " +
-    teks;
-
+  const logElement = document.getElementById("log");
+  const waktu = new Date().toLocaleTimeString("id-ID");
+  logElement.innerText = "[" + waktu + "] " + teks;
 }
 
 </script>
